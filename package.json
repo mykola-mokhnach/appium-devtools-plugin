@@ -24,7 +24,6 @@
   "files": [
     "build/lib",
     "lib",
-    "npm-shrinkwrap.json",
     "tsconfig.json"
   ],
   "type": "module",
