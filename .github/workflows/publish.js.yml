@@ -1,42 +1,76 @@
+# Releases with semantic-release, then publishes a staged, bundled copy of the package to npm.
 name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (no publishing, tagging, or git changes)'
+        required: true
+        type: boolean
+        default: true
+      dist_tag:
+        description: 'npm dist-tag to publish under. Set to "beta" to release this run''s branch as a beta prerelease; leave empty for a normal release.'
+        required: false
+        type: string
+        default: ''
   push:
-    branches: [ main ]
+    branches: [main]
 
 permissions:
   contents: write
-  issues: write
   pull-requests: write
-  id-token: write
+  issues: write
+  id-token: write # to enable use of OIDC for trusted publishing and npm provenance
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
-    - uses: actions/setup-node@v7
-      with:
-        node-version: lts/*
-    - run: |
-        npm install -g appium
-        npm install --no-package-lock
-        npm run build
-      name: Install dev dependencies
-    - run: npm run lint
-      name: Linter
-    - run: npm run test
-      name: Unit Test
-    - run: |
-        rm -rf node_modules
-        npm prune --omit=dev --omit=peer --no-package-lock
-      name: Remove dev dependencies and appium peer dependency
-    - run: npm shrinkwrap --omit=dev --omit=peer
-      name: Create shrinkwrap
-    - run: npm install --only=dev --no-package-lock
-      name: Install dev dependencies for the release
-    - run: npx semantic-release
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      name: Release
+      - uses: actions/checkout@v7.0.1
+      - name: Use Node.js LTS
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: lts/*
+      - run: npm install --no-package-lock
+        name: Install dependencies
+      - run: npm run lint
+        name: Run linter
+      - run: npm run test
+        name: Run NPM Test
+      - run: |
+          dry_run_flag=""
+          if [ "$DRY_RUN" = "true" ]; then
+            dry_run_flag="--dry-run"
+          fi
+          npx semantic-release $dry_run_flag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          # Only opts release.config.mjs into treating this run's branch as the beta channel
+          # when dist_tag was explicitly set to "beta".
+          BETA_BRANCH_NAME: ${{ inputs.dist_tag == 'beta' && github.ref_name || '' }}
+        name: Release
+      - run: echo "NEW_VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+        name: Record released version
+      # package.json may already hold the version being released, so ask npm instead of diffing versions
+      - run: |
+          name="$(node -p "require('./package.json').name")"
+          if out="$(npm view "$name@$NEW_VERSION" version 2>&1)"; then
+            echo "NPM_PUBLISH=false" >> "$GITHUB_ENV"
+          elif echo "$out" | grep -q 'E404'; then
+            echo "NPM_PUBLISH=true" >> "$GITHUB_ENV"
+          else
+            echo "$out"
+            exit 1
+          fi
+        name: Check whether this version is already on npm
+      - run: |
+          dist_tag="$(node -p "require('semver').prerelease('$NEW_VERSION')?.[0] ?? ''")"
+          echo "NPM_DIST_TAG=$dist_tag" >> "$GITHUB_ENV"
+        name: Derive npm dist-tag from released version
+      # semantic-release only bumps the version; the bundle is published here when there was a release.
+      - uses: appium/appium-workflows/.github/actions/publish-npm-bundle@main
+        if: env.NPM_PUBLISH == 'true' && inputs.dry_run != true
+        with:
+          npm-dist-tag: ${{ env.NPM_DIST_TAG }}
